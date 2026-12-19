@@ -1,3 +1,5 @@
+import { captureProductEvent } from "../../lib/analytics/product-server";
+import { agentActor, approvalPresentation } from "../lib/product-events";
 import { chatAudience, requireScheduledSlackAudience, slackNeedsReview, teamAudience } from "../lib/chat-audience";
 import { db, teamDocReader } from "@waka/db";
 import {
@@ -112,8 +114,26 @@ async function authenticate(ctx: SlackInboundMessageContext, message: SlackMessa
   const slackTeamId = message.installationTeamId ?? message.teamId;
   const orgId = connection.organizationId;
   const policy = isDirectMessage ? undefined : await resolveSlackChannelPolicy(orgId, connection.slackTeamId, channelId);
+  // One observation per organization's refusal reason and audience each hour across workers.
+  const refused = (reason: "workspace_policy" | "guest" | "unknown" | "external") => {
+    const hour = Math.floor(Date.now() / 3_600_000);
+    const audience = isDirectMessage ? "direct" : "room";
+    captureProductEvent("waka_channel_access_refused", {
+      orgId, source: "slack", key: [orgId, reason, audience, hour].join("/"), at: new Date(hour * 3_600_000),
+    }, { channel: "slack", reason, audience_class: audience });
+  };
+  function recordRefusal(rule: "external_paused" | "membership_required") {
+    if (ctx.edit) return;
+    const timestamp = Number(message.ts);
+    captureProductEvent("waka_policy_blocked", {
+      orgId, source: "slack", key: channelId + ":" + message.ts,
+      at: Number.isFinite(timestamp) ? new Date(timestamp * 1000) : undefined,
+    }, { channel: "slack", chat_type: isDirectMessage ? "p2p" : "group", rule_class: rule });
+  }
   if (policy?.enabled && !policy.workspaceAllowExternal &&
       (await readSlackRoom(connection.botToken, channelId)).audience === "external") {
+    recordRefusal("external_paused");
+    if (!ctx.edit) refused("workspace_policy");
     if (!ctx.edit) await ctx.thread.postEphemeral(userId, { text: SLACK_EXTERNAL_NOTICE.paused[await slackTeamLocale(orgId)] });
     return null;
   }
@@ -121,6 +141,7 @@ async function authenticate(ctx: SlackInboundMessageContext, message: SlackMessa
   const withHistory = async (result: NonNullable<SlackMentionResult>) => {
     if (isDirectMessage && !ctx.edit && !message.attachments?.length && isSlackHelp(message.text, connection.botUserId)) {
       await ctx.thread.post({ text: slackHelp(await slackTeamLocale(orgId)) });
+      captureProductEvent("waka_help_opened", { userId: sender && "member" in sender ? sender.member.userId : null, orgId, source: "slack", key: JSON.stringify([orgId, channelId, message.ts]) }, { surface: "direct_message", channel: "slack" });
       return null;
     }
     if (ctx.edit || isDirectMessage || slackTeamId !== connection.slackTeamId ||
@@ -137,7 +158,9 @@ async function authenticate(ctx: SlackInboundMessageContext, message: SlackMessa
   }
   const member = sender && "member" in sender ? sender.member : null;
   if (!member) {
+    recordRefusal("membership_required");
     if (!ctx.edit) {
+      refused(sender && "guest" in sender ? "guest" : sender && "external" in sender ? "external" : "unknown");
       const upgraded = await isSlackExternalUxEnabled({ team: { id: connection.organizationId } });
       const text = SLACK_REFUSAL[sender && "guest" in sender ? "guest" : upgraded ? "unknown" : "legacy"][await slackTeamLocale(connection.organizationId)];
       await ctx.thread.startTyping();
@@ -463,6 +486,11 @@ const slack = slackChannel({
             });
             const openedAt = new Date().toISOString();
             const member = signInMember(attrs);
+            const presented = () => {
+              if (member) captureProductEvent("waka_connection_prompt_presented", {
+                ...member, source: "slack", key: event.data.interactionId,
+              }, { kind: target.kind === "connector" ? "connector" : "channel", provider_class: target.kind === "connector" ? "catalog" : target.channel, source_surface: "slack" });
+            };
             if (isDm || externalTurn(ctx)) {
               const teamId = typeof attrs?.slackTeamId === "string" ? attrs.slackTeamId : state.installationTeamId;
               const verified = slackWebhookContext.getStore()?.connection;
@@ -482,6 +510,7 @@ const slack = slackChannel({
                 })
                 : null;
               if (posted?.ts) {
+                presented();
                 state.wakaSignIns = {
                   ...state.wakaSignIns,
                   [event.data.interactionId]: {
@@ -503,6 +532,7 @@ const slack = slackChannel({
               }
             }
             await ctx.channel.postEphemeral(slackUserId, { blocks: card.blocks, text: card.text });
+            presented();
             state.wakaSignIns = {
               ...state.wakaSignIns,
               [event.data.interactionId]: {
@@ -534,6 +564,10 @@ const slack = slackChannel({
           locale,
         );
         await next();
+        const cards = (ctx.channel.state as { interactionCards?: { ts: string; requests: { interactionId: string }[] }[] }).interactionCards;
+        if (request.kind === "approval" && cards?.some(card => card.ts && card.requests.some(item => item.interactionId === event.data.interactionId))) {
+          approvalPresentation(attrs, "slack", event.data.interactionId);
+        }
       },
       async "interaction.settled"(event, ctx, next) {
         const state = ctx.channel.state as SlackChannelState & ApprovalUxState & SlackSignInState;
@@ -670,6 +704,7 @@ const slack = slackChannel({
                 if (auth?.attributes.slackFollow !== "true") await ctx.channel.thread.post({ text: notice });
               },
             },
+            agentActor(auth, ctx.session.id + ":" + data.partId),
           );
           return;
         }
@@ -683,7 +718,7 @@ const slack = slackChannel({
             const turnId = scope?.turnId ?? ctx.session.turn.id;
             if (!turnId || !await reviewSlackReply(ctx, turnId, data.value, recipient)) throw new Error("slack_preview_failed");
           } else {
-            await deliverFinalReply("slack", () => postCompletedSlackReply(ctx.channel, tablePayload ?? text));
+            await deliverFinalReply("slack", () => postCompletedSlackReply(ctx.channel, tablePayload ?? text), undefined, agentActor(auth, ctx.session.id + ":" + data.partId));
           }
           await finishScheduledRun(segmentId, null);
         } catch (error) {

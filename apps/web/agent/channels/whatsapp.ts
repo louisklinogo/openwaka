@@ -1,3 +1,5 @@
+import { postLinkReply } from "../lib/channel-welcome";
+import { agentActor } from "../lib/product-events";
 import { createPostgresState } from "@chat-adapter/state-pg";
 import { createWhatsAppAdapter } from "@chat-adapter/whatsapp";
 import { readWhatsappSettings, whatsappKeyPrefix, whatsappLinkedMemberOf, whatsappMemberOf, whatsappSenderAiChatAvailable, type WhatsappSettings } from "@waka/db";
@@ -83,12 +85,13 @@ function createBridge(settings: WhatsappSettings) {
         if (auth?.attributes.scheduledOccurrenceId) {
           await recordScheduledReply(
             auth, thread.id, text,
-            (text, authorize) => deliverFinalReply("whatsapp", () => deliverWhatsapp(thread.id, { markdown: text }, authorize)),
+            (text, authorize, reply) => deliverFinalReply("whatsapp", () => deliverWhatsapp(thread.id, { markdown: text }, authorize),
+              undefined, reply ? agentActor(auth, session.id + ":" + data.partId) : undefined),
             scheduledDelivery,
           );
         } else {
           const delivery = interactiveDelivery(auth, thread.id);
-          await deliverFinalReply("whatsapp", () => delivery.post({ markdown: text }), delivery);
+          await deliverFinalReply("whatsapp", () => delivery.post({ markdown: text }), delivery, agentActor(auth, session.id + ":" + data.partId));
         }
       },
       async "turn.settled"({ data }, { channel, session, view }) {
@@ -134,7 +137,7 @@ function createBridge(settings: WhatsappSettings) {
     }
     if ((!message.text.trim() && message.attachments.length === 0) || intake.kind === "ignore") return;
     if (intake.kind === "reply") {
-      await thread.post(intake.text);
+      await postLinkReply("whatsapp", intake.welcome, () => thread.post(intake.text));
       return;
     }
     const { member: linkedMember } = intake;

@@ -1,3 +1,5 @@
+import { captureProductEvent } from "../../lib/analytics/product-server";
+import { rejectedApproval } from "../lib/product-events";
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import {
@@ -133,6 +135,7 @@ function sameDocMemberResponder({ request, response }: {
   if (sameInteractiveRequester(request.principal, response.principal)) {
     return { status: "allowed" as const };
   }
+  rejectedApproval(response.principal, "wrong_requester");
   return { status: "rejected" as const, reason: "Only the person who requested this Doc action can answer." };
 }
 
@@ -650,6 +653,9 @@ export function publishDocTool(blobs: () => BlobStore = workspaceBlobStore, orig
             }).catch(() => console.warn("Slack Doc staging rollback failed"));
             throw error;
           }
+        }
+        if (!review && !updating && result.changed && result.version.number === 1) {
+          captureProductEvent("waka_artifact_created", { userId, orgId, source: "agent", key: result.doc.id, at: result.version.createdAt }, { kind: "doc", visibility: result.doc.visibility });
         }
         return {
           docId: result.doc.id,

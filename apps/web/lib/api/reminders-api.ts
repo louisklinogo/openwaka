@@ -1,10 +1,8 @@
 import {
   POST_MESSAGE_TOOL,
   SEND_FILE_TOOL,
-  cancelReminder,
   createReminder,
   db,
-  editReminder,
   effectiveContextMode,
   ensureChat,
   isCurrentImessageLink,
@@ -29,6 +27,8 @@ import {
 } from "@waka/db";
 import { onceAtInZone, parseLocalDateTime, wallToInstant } from "@waka/db/reminder-schedule";
 import { sql } from "drizzle-orm";
+import { captureProductEvent } from "../analytics/product-server";
+import { cancelTrackedReminder, captureReminderCreated, editTrackedReminder } from "../reminder-analytics";
 import { aisaTurnLimitMicros } from "../aisa-limit";
 import { telegramBotToken } from "../telegram-bot";
 import type { OrgActor } from "./org-context";
@@ -403,7 +403,7 @@ export function defaultVisibility(chatId: string | null): "org" | "personal" {
  */
 export async function createReminderForOrg(
   actor: OrgActor,
-  body: { title?: unknown; instruction?: unknown; schedule?: unknown; chatId?: unknown; platform?: unknown; visibility?: unknown; contextMode?: unknown; aisaBudgetMicros?: unknown },
+  body: { entryPoint?: unknown; setupTemplate?: unknown; title?: unknown; instruction?: unknown; schedule?: unknown; chatId?: unknown; platform?: unknown; visibility?: unknown; contextMode?: unknown; aisaBudgetMicros?: unknown },
   now = new Date(),
 ) {
   const title = textField(body.title, TITLE_MAX);
@@ -469,7 +469,14 @@ export async function createReminderForOrg(
     schedule: parsed.schedule,
     now,
   });
+  const entry = body.entryPoint;
+  const channel = typeof body.platform === "string" ? body.platform : "whatsapp";
+  captureReminderCreated(reminder, channel, "web", entry === "form" || entry === "duplicate" || entry === "setup" ? entry : "api");
   const created = await db.query.reminder.findFirst({ where: { id: reminder.id }, with: withRelations(actor.organizationId) }).then(requireRow);
+  if (created.kind === "once" && (body.setupTemplate === "default" || body.setupTemplate === "edited")) {
+    captureProductEvent("waka_setup_try_started", { userId: actor.userId, orgId: actor.organizationId, key: created.id, at: created.createdAt },
+      { channel: reminderChannel(created.chat?.platform), edited: body.setupTemplate === "edited" });
+  }
   return { ok: true as const, reminder: toReminderView(actor, created) };
 }
 
@@ -501,7 +508,7 @@ export async function updateReminderForOrg(
   if (!prepared.ok) return { ok: false as const, error: prepared.error };
   let updated;
   try {
-    updated = await editReminder(reminderId, prepared.patch, now, (lockedExisting) => {
+    updated = await editTrackedReminder(actor, "web", reminderChannel(existing?.chat?.platform), reminderId, prepared.patch, now, (lockedExisting) => {
       assertLockedReminderUpdateAllowed(actor, lockedExisting, prepared.patch);
     });
   } catch (error) {
@@ -522,7 +529,14 @@ export async function updateReminderForOrg(
  * Only creators and admins can trigger a run. Private chat tasks reject web requests with private_chat_task.
  */
 export async function runReminderNowForOrg(actor: OrgActor, reminderId: string) {
-  return runReminderNow(actor, await getReminderForOrg(actor, reminderId));
+  const task = await getReminderForOrg(actor, reminderId);
+  const run = await runReminderNow(actor, task);
+  if (task && run.ok && !run.reused) {
+    captureProductEvent("waka_scheduled_run_requested", {
+      userId: actor.userId, orgId: actor.organizationId, key: run.occurrenceId,
+    }, { channel: reminderChannel(task.chat?.platform), trigger: "manual", context_mode: effectiveContextMode(task) });
+  }
+  return run;
 }
 
 /** Only the creator or an admin can cancel. Cancellation is final and retains the task and its run history. */
@@ -530,7 +544,7 @@ export async function cancelReminderForOrg(actor: OrgActor, reminderId: string) 
   const existing = await getReminderForOrg(actor, reminderId);
   if (!existing) return { ok: false as const, error: "not_found" as const };
   if (!canManageReminder(actor, existing)) return { ok: false as const, error: "forbidden" as const };
-  const cancelled = await cancelReminder(reminderId, existing.visibility);
+  const cancelled = await cancelTrackedReminder(actor, "web", reminderChannel(existing.chat?.platform), reminderId, existing.visibility);
   const reloaded = cancelled && await getReminderForOrg(actor, reminderId);
   if (!reloaded) return { ok: false as const, error: "not_found" as const };
   return { ok: true as const, reminder: toReminderView(actor, reloaded) };

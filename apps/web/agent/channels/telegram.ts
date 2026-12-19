@@ -1,3 +1,6 @@
+import { postLinkReply } from "../lib/channel-welcome";
+import { captureProductEvent } from "../../lib/analytics/product-server";
+import { agentActor, approvalPresentation } from "../lib/product-events";
 import { db, telegramMemberOf, type MessagePart } from "@waka/db";
 import { sql } from "drizzle-orm";
 import { POST, type ChannelEventContext, type RouteHandlerArgs } from "eve/channels";
@@ -83,7 +86,7 @@ const bridge = telegramChannel({
     const intake = await telegramIntake(message);
     if (!intake) return null;
     if ("reply" in intake) {
-      await telegram.post(intake.reply);
+      await postLinkReply("telegram", intake.welcome, () => telegram.post(intake.reply));
       return null;
     }
     await telegram.startTyping().catch(() => undefined);
@@ -116,8 +119,11 @@ const bridge = telegramChannel({
           return;
         }
         try {
-          const { id } = await deliverFinalReply("telegram", () => channel.telegram.post(text));
-          if (!id) throw new Error("Telegram returned no message ID");
+          const { id } = await deliverFinalReply("telegram", async () => {
+            const sent = await channel.telegram.post(text);
+            if (!sent.id) throw new Error("Telegram returned no message ID");
+            return sent;
+          }, undefined, agentActor(auth, session.id + ":" + data.partId));
           const part: MessagePart = {
             type: "tool-post_message", toolCallId: id, state: "output-available", input: { text }, output: { ok: true },
           };
@@ -133,7 +139,7 @@ const bridge = telegramChannel({
           post: async (notice) => {
             if (await currentTelegramLink(auth, chatId)) await channel.telegram.post(notice);
           },
-        });
+        }, agentActor(auth, session.id + ":" + data.partId));
       }
     },
     async "turn.settled"({ data }, { channel, session, view }) {
@@ -343,6 +349,7 @@ handlers["interaction.opened"] = async (event, ctx) => {
       const sent = await ctx.telegram.post({ text: rendered.text, reply_markup: rendered.reply_markup });
       if (sent.id) {
         messageId = sent.id;
+        approvalPresentation(ctx.session?.auth?.current?.attributes, "telegram", interactionId);
         if (batch) {
           const key = JSON.stringify([ctx.telegram.chatId, messageId]);
           await db.execute(sql`INSERT INTO chat_state_cache (key_prefix, cache_key, value)
@@ -385,6 +392,9 @@ handlers["interaction.opened"] = async (event, ctx) => {
   const openedAt = new Date().toISOString();
   try {
     const { id } = await ctx.telegram.post(signInCard({ locale, scope: target.scope, service: serviceName, url: signIn.url }));
+    if (member) captureProductEvent("waka_connection_prompt_presented", { ...member, source: "agent", key: interactionId }, {
+      kind: "connector", provider_class: "catalog", source_surface: "telegram",
+    });
     ctx.state.connectorSignIns = {
       ...ctx.state.connectorSignIns, [interactionId]: {
         messageId: id, provider: target.service, serviceName, scope: target.scope, ...(target.connectionId && { connectionId: target.connectionId }),

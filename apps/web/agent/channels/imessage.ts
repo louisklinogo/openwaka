@@ -1,3 +1,5 @@
+import { postLinkReply } from "../lib/channel-welcome";
+import { agentActor } from "../lib/product-events";
 import { createPostgresState } from "@chat-adapter/state-pg";
 import { readImessageSettings, type ImessageSettings, type MessagePart } from "@waka/db";
 import type { FileUpload, Message, PostableMarkdown, Thread } from "chat";
@@ -57,7 +59,7 @@ async function createBridge(settings: ImessageSettings) {
             return;
           }
           try {
-            const { messageId } = await deliverFinalReply("imessage", () => deliverImessage(thread.id, { markdown: text }));
+            const { messageId } = await deliverFinalReply("imessage", () => deliverImessage(thread.id, { markdown: text }), undefined, agentActor(auth, session.id + ":" + data.partId));
             const part: MessagePart = {
               type: "tool-post_message", toolCallId: messageId, state: "output-available", input: { text }, output: { ok: true },
             };
@@ -72,7 +74,7 @@ async function createBridge(settings: ImessageSettings) {
         // The handle may have been unlinked or moved to another team while the turn ran.
         if (!await currentImessageLink(auth)) return;
         // Not retried and no notice: the Linq and Photon clients retry by themselves.
-        await deliverFinalReply("imessage", () => deliverImessage(thread.id, { markdown: text })).catch(() => undefined);
+        await deliverFinalReply("imessage", () => deliverImessage(thread.id, { markdown: text }), undefined, agentActor(auth, session.id + ":" + data.partId)).catch(() => undefined);
       },
       async "turn.settled"({ data }, { channel, session, view }) {
         clearTrackedInteractions(channel.state as ApprovalUxState);
@@ -118,7 +120,7 @@ async function createBridge(settings: ImessageSettings) {
     if (intake.kind === "reply") {
       // Logged, not thrown: on its shared lines Photon refuses to message a number the admin has not added, which an
       // unlinked sender may be.
-      await thread.post(intake.text).catch(() => console.warn(`Could not send the iMessage ${intake.reason} reply`));
+      await postLinkReply("imessage", intake.welcome, () => thread.post(intake.text)).catch(() => console.warn(`Could not send the iMessage ${intake.reason} reply`));
       return;
     }
     const attributes = await typedApprovalAttributes(state, {
