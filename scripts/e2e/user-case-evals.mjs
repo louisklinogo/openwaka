@@ -5,10 +5,11 @@ import { startFakeEmail } from "./fake-email.mjs";
 import { graphFixture } from "./fake-graph.mjs";
 import { startFakeMcp } from "./fake-mcp.mjs";
 import { startLocalEvals } from "./slack-evals.mjs";
+import { officeFixture, paidResponse } from "./fake-everyday.mjs";
 
 function paidData(mcp, key) {
   const calls = [], failures = new Set(), rates = new Map(), warnings = [];
-  const cost = 10000;
+  const cost = 10000, fixtures = new Map();
   mcp.routes.set("/data", (req, res, body) => {
     const { id, method, params } = JSON.parse(body);
     if (method !== "tools/call" || req.headers.authorization !== "Bearer " + key) return res.writeHead(401).end();
@@ -18,12 +19,15 @@ function paidData(mcp, key) {
       return res.writeHead(504).end();
     const schema = { name: "rates.lookup", arguments_schema: { type: "object", properties: { symbol: { type: "string" } } } };
     let structuredContent;
-    if (name === "search") structuredContent = { tools: [schema] };
+    if (fixtures.has("live")) structuredContent = paidResponse(fixtures.get("live"), name, args);
+    else if (name === "search") structuredContent = { tools: [schema] };
     else if (name === "batch_get_schema") structuredContent = { tools: { [schema.name]: schema } };
     else if (["batch_use", "batch_quote"].includes(name)) {
       structuredContent = { results: args.calls.map(({ call_id, arguments: input }) => {
         if (failures.has(input.symbol)) return { call_id, successful: false, error: { type: "invalid_arguments" } };
         const rate = rates.get(input.symbol);
+        const error = name === "batch_quote" ? rate?.quoteError : rate?.useError;
+        if (error) return { call_id, successful: false, error };
         const price = rate?.price ?? (input.bulk ? 400000 : cost);
         const data = { currency: "USD", estimated_cost_micros_usd: price, max_cost_micros_usd: price,
           estimate_kind: "exact", may_exceed_estimate: false };
@@ -31,16 +35,18 @@ function paidData(mcp, key) {
         return name === "batch_quote" ? { call_id, successful: true, data }
           : { call_id, successful: true, customer_cost_micros_usd: price, data: { ...input, value: rate?.value ?? 73 } };
       }) };
+      if (args.calls.some(c => rates.get(c.arguments.symbol)?.reverse)) structuredContent.results.reverse();
     } else return res.writeHead(400).end();
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id, result: { structuredContent } }));
   });
-  return { calls, failures, cost, rates, warnings };
+  return { calls, failures, cost, rates, warnings, fixtures };
 }
 
 export async function startUserCaseEvals() {
   const mode = process.env.WAKA_USER_CASE_MODE;
   if (!["protocol", "live"].includes(mode)) throw new Error("Select protocol or live user cases");
   const credit = process.env.WAKA_USER_CASE_GROUP === "credit" || process.argv.some(arg => /user-cases\/(U36|U38)$/.test(arg));
+  const everyday = process.env.WAKA_EVERYDAY_EVALS === "1";
   const resources = [];
   /** @template T @param {T} resource @returns {T} */
   const register = resource => { resources.unshift(resource); return resource; };
@@ -61,7 +67,7 @@ export async function startUserCaseEvals() {
     const token = "123456:" + randomUUID();
     const telegram = [];
     for (const method of ["getMe", "sendMessage", "sendDocument", "sendMessageDraft", "sendChatAction",
-      "editMessageText", "editMessageReplyMarkup", "answerCallbackQuery", "deleteMessage"]) {
+      "editMessageText", "editMessageReplyMarkup", "answerCallbackQuery", "deleteMessage", ...(everyday ? ["setWebhook", "getWebhookInfo"] : [])]) {
       mcp.routes.set("/bot" + token + "/" + method, async (req, res, body) => {
         const type = req.headers["content-type"] ?? "";
         const input = type.startsWith("multipart/") ?
@@ -89,7 +95,12 @@ export async function startUserCaseEvals() {
     });
     await new Promise((resolve, reject) => linq.once("error", reject).listen(0, "127.0.0.1", resolve));
     register({ close: () => new Promise(resolve => linq.close(resolve)) });
+    const stripe = everyday && credit ? register(await (await import("./fake-stripe.mjs")).startFakeStripe({
+      webUrl: "http://127.0.0.1",
+    })) : undefined;
     const services = {
+      ...(stripe && { ...stripe.env, WAKA_STARTER_USD: "2.50", WAKA_STARTER_SLACK_USD: "10",
+        WAKA_STARTER_CHAT_APP_USD: "2.50", WAKA_STARTER_TEAM_USD: "10" }),
       LINQ_API_KEY: randomUUID(), LINQ_WEBHOOK_SECRET: "whsec_" + Buffer.from(randomUUID()).toString("base64"),
       LINQ_PHONE_NUMBER: "+14155550100", LINQ_API_BASE_URL: "http://127.0.0.1:" + linq.address().port,
       ...email.env, ...mcp.env, WAKA_SLACK_EVAL_OFFLINE: "1",
@@ -114,6 +125,10 @@ export async function startUserCaseEvals() {
       } });
     }
     const stack = register(await startLocalEvals(credit ? "billing" : mode, { services }));
+    const liveEveryday = everyday && mode === "live";
+    const pages = new Map(), visits = [];
+    const office = liveEveryday ? await officeFixture(stack.blobs) : undefined;
+    if (liveEveryday) stack.connector.everydayReads();
     // Chat SDK adapters create independent pools. Drain them before dropping the
     // disposable database so an idle adapter never receives a forced disconnect.
     const pools = new Set();
@@ -122,7 +137,7 @@ export async function startUserCaseEvals() {
       if (this !== stack.pool && this.options.connectionString === process.env.DATABASE_URL) pools.add(this);
       return connect.apply(this, args);
     };
-    const counters = { external: 0, liveModels: 0, tracked: 0, transcriptions: 0 };
+    const counters = { external: 0, liveModels: 0, tracked: 0, blocked: 0, transcriptions: 0 };
     const localFetch = globalThis.fetch, warn = console.warn;
     const recordings = new Map(), holds = new Map(), responses = new Map(), drafts = [];
     console.warn = function (value, ...rest) {
@@ -133,6 +148,11 @@ export async function startUserCaseEvals() {
     };
     globalThis.fetch = async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : input);
+      if (liveEveryday && init?.redirect === "manual" && pages.has(url.href) &&
+          url.protocol === "https:" && url.hostname.endsWith(".example")) {
+        visits.push(url.href);
+        return new Response(pages.get(url.href), { headers: { "content-type": "text/html; charset=utf-8" } });
+      }
       if (mode === "live" && url.origin === whatsapp.url && !url.pathname.startsWith("/bytes/") &&
           whatsapp.media.has(url.pathname.split("/").at(-1))) {
         const response = await localFetch(input, init);
@@ -186,8 +206,13 @@ export async function startUserCaseEvals() {
       globalThis.fetch = localFetch;
       pg.Pool.prototype.connect = connect;
       await Promise.all([...pools].filter(pool => !pool.ending).map(pool => pool.end()));
-      if (mode === "live" && counters.liveModels !== counters.tracked)
+      if (everyday && mode === "protocol" && (counters.external || counters.liveModels || counters.transcriptions ||
+          stack.slack.errors.length || stack.slack.cases.size || stack.slack.tasks.size))
+        throw new Error("Unexpected traffic or outstanding everyday fixtures at teardown");
+      if (mode === "live" && counters.liveModels !== counters.tracked + counters.blocked)
         throw new Error("Unattributed Gateway inference in live user cases");
+      if (liveEveryday && (counters.external || counters.transcriptions || stack.slack.cases.size || stack.slack.tasks.size))
+        throw new Error("Unexpected traffic or outstanding live everyday fixtures");
     } });
     if (mode === "live") stack.connector.addActions([
       { service: "linear", actionId: "linear.get_issue", description: "Find one issue by its ticket reference.", operationType: "read",
@@ -201,7 +226,7 @@ export async function startUserCaseEvals() {
       operationType: name === "delete_message" ? "destructive" : "write", inputSchema: { type: "object", required: [], properties: {} },
     })));
     return { ...stack, close, userCases: { mode, credit, counters, paid, email, mcp, graph, phone, whatsapp, telegram, messages,
-      recordings, holds, responses, drafts } };
+      stripe, recordings, holds, responses, drafts, office, pages, visits } };
   } catch (error) {
     await close();
     throw error;
