@@ -659,8 +659,8 @@ export function buildSlackReplyPayload(markdown: string): SlackReplyBlocksPayloa
   const before = lines.slice(0, table.startLine).join("\n").trim();
   const after = lines.slice(table.endLine).join("\n").trim();
 
+  if (before.length + after.length > SLACK_MARKDOWN_BLOCK_MAX_CHARS) return null;
   if (before) {
-    if (before.length > SLACK_MARKDOWN_BLOCK_MAX_CHARS) return null;
     blocks.push({ type: "markdown", text: before });
   }
   blocks.push({
@@ -669,7 +669,6 @@ export function buildSlackReplyPayload(markdown: string): SlackReplyBlocksPayloa
     rows: slackRows,
   });
   if (after) {
-    if (after.length > SLACK_MARKDOWN_BLOCK_MAX_CHARS) return null;
     blocks.push({ type: "markdown", text: after });
   }
 

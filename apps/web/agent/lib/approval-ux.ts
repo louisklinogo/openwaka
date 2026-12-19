@@ -121,9 +121,17 @@ export function extractPlainMessageText(message: unknown): string | null {
   return texts.join("\n");
 }
 
+const slackUserMention = /<@([A-Z0-9]+)(?:\|[^>]*)?>/gu;
+
 /** Strip Slack bot mentions (`<@U12345>` / `<@U12345|waka>`) before checking for standalone typed approvals. */
-export function stripSlackBotMention(text: string): string {
-  return text.replace(/<@[A-Z0-9]+(?:\|[^>]*)?>/gu, "").trim();
+export function stripSlackBotMention(text: string, botUserId: string): string {
+  return text.replace(slackUserMention, (tag, id) => id === botUserId ? "" : tag).trim();
+}
+
+/** After the verified bot mention is removed, a decision addressed to someone else leaves the card open. */
+export function isRedirectedSlackDecision(text: string): boolean {
+  const words = text.replace(slackUserMention, " ");
+  return words !== text && parseTypedApprovalDecision(words) !== null;
 }
 
 function matchDecisionOptionId(decision: ApprovalDecision, optionIds: readonly string[]): string | null {
@@ -354,13 +362,12 @@ function localizeSlackSettledControls(
 ): SlackCardMessageLike {
   const mention = answeredBy ? `<@${answeredBy}>` : undefined;
   const label = localizeApprovalOutcome(outcome, locale, mention);
-  const plainLabel = localizeApprovalOutcome(outcome, locale, answeredBy);
   const icon = outcome === "accepted" ? ":white_check_mark:" : outcome === "declined" ? ":no_entry_sign:" : ":information_source:";
   const summaryLine = `${icon} *${label}*`;
   const text = `${truncateSlackMrkdwn(escapeSlackMrkdwn(prompt), 2900)}\n${summaryLine}`;
   return {
     blocks: [{ type: "section", text: { type: "mrkdwn", text } }],
-    text: plainLabel,
+    text: label,
   };
 }
 

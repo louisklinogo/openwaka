@@ -1,4 +1,5 @@
 import { db } from "@waka/db";
+import { defineState } from "eve/context";
 import { defineDynamic, defineTool, type ToolContext } from "eve/tools";
 import { z } from "zod";
 
@@ -107,13 +108,19 @@ async function rooms(orgId: string, connection: { slackTeamId: string; botToken:
   return joined.map(channel => ({ ...channel, policy: policies.get(channel.id) ?? DEFAULT_SLACK_CHANNEL_POLICY }));
 }
 
-function findRoom(all: Room[], channel: string) {
+function findRoom(all: Room[], channel: string, pinned?: Target) {
+  // A name can move between channels. Recheck the channel shown on the original card by ID only.
+  if (pinned) return all.find(room => room.id === pinned.channelId);
   const wanted = channel.replace(/^#/, "").replace(/^<#([CG][A-Z0-9]+)(\|[^>]*)?>$/, "$1");
   return all.find(room => room.id === wanted) ?? all.find(room => room.name.toLowerCase() === wanted.toLowerCase());
 }
 
+type Target = { connectionId: string; teamId: string; channelId: string; requestedChannel: string; prompt: string };
+const targets = defineState<{ turnId: string; calls: Record<string, Target> }>(
+  "waka.slack.settingsTargets", () => ({ turnId: "", calls: {} }),
+);
+
 export function slackChannelSettingsTools() {
-  const pending = new Map<string, { room: Room; locale: Locale }>();
   return {
     slack_channel_settings: defineTool({
       description: "List the external Slack channels (Slack Connect, with people outside the team) Waka has joined and how Waka posts " +
@@ -151,19 +158,28 @@ export function slackChannelSettingsTools() {
           const input = parseToolInput(updateInput, toolInput);
           if (!input.threadReplyMode && !input.newPostsMode) return { type: "denied" as const, reason: NOTHING_TO_CHANGE };
           const { orgId, connection } = await adminWorkspace(session.auth);
-          const room = findRoom(await rooms(orgId, connection), input.channel);
+          const turnId = session.turn.id;
+          const state = targets.get();
+          const pinned = state.turnId === turnId ? state.calls[callId] : undefined;
+          const room = findRoom(await rooms(orgId, connection), input.channel, pinned);
           if (!room) return { type: "denied" as const, reason: `Waka has not joined a Slack channel matching "${input.channel}". Call slack_channel_settings to see the channels.` };
           const reason = blocked(room, input);
           if (reason) return { type: "denied" as const, reason };
           const locale = input.language ?? (session.auth.current ? await memberLocale(session.auth.current.principalId) : "en");
-          pending.set(callId, { room, locale });
+          targets.update(previous => {
+            const calls = previous.turnId === turnId ? previous.calls : {};
+            if (Object.hasOwn(calls, callId)) return previous;
+            const target = { connectionId: connection.id, teamId: connection.slackTeamId, channelId: room.id,
+              requestedChannel: input.channel, prompt: slackChannelSettingsPrompt(room, input, locale) };
+            return { turnId, calls: { ...calls, [callId]: target } };
+          });
           return decision;
         },
         response: sameMember,
-        prompt({ input, callId }) {
-          const found = pending.get(callId);
-          if (!found) return "Change how Waka posts in this Slack channel?";
-          return slackChannelSettingsPrompt(found.room, parseToolInput(updateInput, input), found.locale);
+        prompt({ callId }) {
+          const target = targets.get().calls[callId];
+          if (!target) throw new Error("Slack channel approval details are unavailable.");
+          return target.prompt;
         },
       },
       async execute(input, ctx: ToolContext) {
@@ -171,14 +187,18 @@ export function slackChannelSettingsTools() {
         const parsed = parseToolInput(updateInput, input);
         if (!parsed.threadReplyMode && !parsed.newPostsMode) throw new Error(NOTHING_TO_CHANGE);
         const { orgId, userId, connection } = await adminWorkspace(ctx.session.auth);
-        const room = findRoom(await rooms(orgId, connection), parsed.channel);
-        const approved = pending.get(ctx.callId)?.room;
-        pending.delete(ctx.callId);
-        if (!room || (approved && approved.id !== room.id)) throw new Error("That Slack channel is no longer available.");
+        const { turnId, calls } = targets.get();
+        const approved = calls[ctx.callId];
+        const room = findRoom(await rooms(orgId, connection), parsed.channel, approved);
+        if (!room) throw new Error("That Slack channel is no longer available.");
         const reason = blocked(room, parsed);
         if (reason) throw new Error(reason);
+        if (turnId !== ctx.session.turn.id || approved?.connectionId !== connection.id ||
+            approved.teamId !== connection.slackTeamId || approved.requestedChannel !== parsed.channel) {
+          throw new Error("That Slack channel approval is missing or has changed. Request a fresh review.");
+        }
         const saved = await saveSlackChannelPolicies(orgId, userId, {
-          slackTeamId: connection.slackTeamId,
+          slackTeamId: connection.slackTeamId, connectionId: approved.connectionId,
           updates: [{ channelId: room.id, threadReplyMode: parsed.threadReplyMode, newPostsMode: parsed.newPostsMode }],
         });
         if (!saved) throw new Error("Slack was disconnected. Nothing changed.");
